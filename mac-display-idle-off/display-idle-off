@@ -1,0 +1,88 @@
+#!/bin/sh
+# display-idle-off: turn a Mac's display off after you walk away, even while coding agents
+# keep it awake.
+#
+# Agents that drive a browser (Playwright, Chrome over CDP, desktop agent apps) take
+# screenshots. Each screenshot creates a short "Capturing" display assertion, and each one
+# restarts macOS's display-sleep countdown. A video playing in an agent's browser holds a
+# "Video Wake Lock". With agents busy, the screen stays on for hours.
+#
+# This script runs every minute from a launchd agent. Once there has been no keyboard or
+# mouse input for IDLE_MIN minutes, it runs `pmset displaysleepnow`, unless an app you use
+# (a call, a video in your own browser) holds the display on. It never stops the Mac itself
+# from sleeping and never touches power settings.
+#
+# Usage:
+#   display-idle-off              check once (what launchd runs every minute)
+#   display-idle-off --dry-run    say what it would do now
+#   display-idle-off --install    install the launchd agent for this copy of the script
+#   display-idle-off --uninstall  remove the launchd agent
+#
+# Settings (environment variables):
+#   DISPLAY_IDLE_MIN     minutes without input before the display goes off (default 10)
+#   DISPLAY_IDLE_AGENTS  extra process names whose display locks count as agent activity,
+#                        separated by |   (example: 'MyAgentBrowser|Electron')
+
+IDLE_MIN=${DISPLAY_IDLE_MIN:-10}
+LABEL=local.display-idle-off
+PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+LOG="$HOME/Library/Logs/display-idle-off.log"
+
+# Process names whose display locks are agent activity, not you. powerd and caffeinate are
+# included because agents start them too; edit this list for your own setup.
+AGENT_OWNERS='Google Chrome Beta|Google Chrome for Testing|chrome-headless-shell|Chromium|Claude|SkyComputerUseService|Codex|Cursor|powerd|caffeinate'
+[ -n "$DISPLAY_IDLE_AGENTS" ] && AGENT_OWNERS="$AGENT_OWNERS|$DISPLAY_IDLE_AGENTS"
+
+case $1 in
+  --install)
+    self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+    mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+    cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>$LABEL</string>
+  <key>ProgramArguments</key>
+  <array><string>/bin/sh</string><string>$self</string></array>
+  <key>StartInterval</key><integer>60</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardOutPath</key><string>$LOG</string>
+  <key>StandardErrorPath</key><string>$LOG</string>
+</dict>
+</plist>
+EOF
+    launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null
+    launchctl bootstrap "gui/$(id -u)" "$PLIST" && echo "installed: checks every minute; log at $LOG"
+    exit $? ;;
+  --uninstall)
+    launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null
+    rm -f "$PLIST" && echo "removed $LABEL"
+    exit 0 ;;
+esac
+
+idle_s=$(ioreg -c IOHIDSystem | awk '/HIDIdleTime/ {print int($NF/1000000000); exit}')
+[ -n "$idle_s" ] || exit 0
+[ "$idle_s" -ge $((IDLE_MIN * 60)) ] || { [ "$1" = "--dry-run" ] && echo "idle ${idle_s}s; under ${IDLE_MIN} min, nothing to do"; exit 0; }
+
+# Act once per idle stretch: if we already turned the display off since the last input, stop.
+marker="${TMPDIR:-/tmp}/display-idle-off.last"
+now=$(date +%s)
+last=$(cat "$marker" 2>/dev/null || echo 0)
+[ "$1" != "--dry-run" ] && [ $((now - last)) -lt "$idle_s" ] && exit 0
+
+# A display lock from an app you use (a call, a video) keeps the screen on.
+# "Capturing" locks are screenshots and never count.
+user_lock=$(pmset -g assertions | grep -E 'PreventUserIdleDisplaySleep|NoDisplaySleepAssertion|PreventDisplaySleep' \
+  | grep -E '^ +pid [0-9]+\(' | grep -v '"Capturing"' | grep -vE "pid [0-9]+\(($AGENT_OWNERS)\)")
+if [ -n "$user_lock" ]; then
+  [ "$1" = "--dry-run" ] && echo "idle ${idle_s}s; kept on by: $user_lock"
+  exit 0
+fi
+
+if [ "$1" = "--dry-run" ]; then
+  echo "idle ${idle_s}s; would turn the display off"
+else
+  echo "$(date '+%Y-%m-%d %H:%M:%S') idle ${idle_s}s; display off"
+  pmset displaysleepnow && echo "$now" > "$marker"
+fi
