@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "workspace": {
+    "name": "prompts",
+    "createdAt": 1781288180204,
+    "preset": "starter"
+  },
+  "authorizedRoots": [
+    "/Users/chiragpatnaik/Code/prompts"
+  ],
+  "reload": null
+}
